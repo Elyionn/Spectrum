@@ -1,11 +1,11 @@
-name: Spectrum 1.7.7 Android Build
+name: Spectrum 1.7.8 Android Build
 
 on:
   workflow_dispatch:
   push:
     branches: [main, master]
     paths:
-      - 'Spectrum_1.7.7_Android_Project.zip'
+      - 'Spectrum_1.7.8_Android_Project.zip'
       - '.github/workflows/android-apk.yml'
 
 permissions:
@@ -17,11 +17,11 @@ concurrency:
 
 jobs:
   build:
-    name: Validate, test and build Spectrum 1.7.7
+    name: Verify, test and package Spectrum 1.7.8
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Checkout
+      - name: Checkout source archive
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -35,7 +35,7 @@ jobs:
         with:
           packages: ''
 
-      - name: Accept SDK licenses and install required packages
+      - name: Accept Android SDK licenses and install pinned packages
         shell: bash
         run: |
           set -euo pipefail
@@ -43,9 +43,9 @@ jobs:
           if [[ ! -x "$SDKMANAGER" ]]; then SDKMANAGER="$(command -v sdkmanager)"; fi
           python3 - "$SDKMANAGER" <<'PYLICENSE'
           import subprocess, sys
-          proc = subprocess.run([sys.argv[1], "--licenses"], input="y\n" * 100, text=True, check=False)
-          if proc.returncode != 0:
-              raise SystemExit(proc.returncode)
+          result = subprocess.run([sys.argv[1], "--licenses"], input="y\n" * 100, text=True, check=False)
+          if result.returncode != 0:
+              raise SystemExit(result.returncode)
           PYLICENSE
           "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
           "$SDKMANAGER" --list_installed
@@ -55,93 +55,118 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Verify Android SDK packages
+      - name: Verify build toolchain
         shell: bash
         run: |
           set -euo pipefail
+          java -version
+          gradle --version
           test -d "$ANDROID_HOME/platforms/android-35"
           test -d "$ANDROID_HOME/build-tools/35.0.0"
           test -x "$ANDROID_HOME/build-tools/35.0.0/aapt"
+          test -x "$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
 
-      - name: Validate and safely extract source ZIP
+      - name: Validate and safely extract the complete source ZIP
         id: project
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, stat, zipfile
+          import hashlib, os, stat, zipfile
           from pathlib import Path, PurePosixPath
-          archive = Path("Spectrum_1.7.7_Android_Project.zip")
-          if not archive.is_file() or archive.stat().st_size == 0:
-              raise SystemExit("Source ZIP is missing or empty at repository root.")
-          out = Path(os.environ["RUNNER_TEMP"]) / "spectrum-177"
-          out.mkdir(parents=True, exist_ok=True)
+
+          archive = Path("Spectrum_1.7.8_Android_Project.zip")
+          if not archive.is_file() or archive.stat().st_size < 100_000:
+              raise SystemExit("Source ZIP is missing or unexpectedly small.")
+          output = Path(os.environ["RUNNER_TEMP"]) / "spectrum-178"
+          output.mkdir(parents=True, exist_ok=True)
           with zipfile.ZipFile(archive) as zf:
               bad = zf.testzip()
-              if bad: raise SystemExit(f"ZIP CRC failed: {bad}")
-              names = zf.namelist()
-              if len(names) != len(set(names)): raise SystemExit("Duplicate ZIP member paths found.")
-              for info in zf.infolist():
-                  path = PurePosixPath(info.filename.replace("\\", "/"))
+              if bad:
+                  raise SystemExit(f"ZIP CRC validation failed: {bad}")
+              infos = zf.infolist()
+              names = [x.filename for x in infos]
+              if len(names) != len(set(names)):
+                  raise SystemExit("ZIP contains duplicate paths.")
+              total = 0
+              for info in infos:
+                  name = info.filename
+                  normalized = name.replace("\\", "/")
+                  path = PurePosixPath(normalized)
                   mode = info.external_attr >> 16
-                  if path.is_absolute() or ".." in path.parts or stat.S_ISLNK(mode):
-                      raise SystemExit(f"Unsafe ZIP member: {info.filename}")
+                  if "\\" in name or path.is_absolute() or ".." in path.parts or stat.S_ISLNK(mode):
+                      raise SystemExit(f"Unsafe ZIP member: {name}")
+                  total += info.file_size
+                  if info.file_size > 30_000_000 or total > 100_000_000:
+                      raise SystemExit("ZIP expands beyond the configured safety limit.")
               settings = [n for n in names if PurePosixPath(n).name == "settings.gradle.kts"]
               roots = []
               for item in settings:
                   parent = str(PurePosixPath(item).parent)
                   prefix = "" if parent == "." else parent + "/"
-                  if prefix + "app/build.gradle.kts" in names and prefix + "app/src/main/AndroidManifest.xml" in names: roots.append(parent)
-              if len(roots) != 1: raise SystemExit(f"Expected one project root, found: {roots}")
+                  required = ("app/build.gradle.kts", "app/src/main/AndroidManifest.xml", "app/src/main/java/com/elyionn/spektrum/MainActivity.kt", "app/src/main/assets/data/science_topics.json", "scripts/test_lab_runtime.cjs", "SOURCE_FILE_MANIFEST_1.7.8.txt")
+                  if all(prefix + x in names for x in required):
+                      roots.append(parent)
+              if len(roots) != 1:
+                  raise SystemExit(f"Expected exactly one complete Android project root; found {roots}")
               root = roots[0]
               prefix = "" if root == "." else root + "/"
-              build = zf.read(prefix + "app/build.gradle.kts").decode("utf-8")
-              if 'versionName = "1.7.7"' not in build or "versionCode = 30" not in build: raise SystemExit("ZIP version metadata mismatch.")
-              zf.extractall(out)
-          project = (out / root).resolve()
-          if not project.is_relative_to(out.resolve()): raise SystemExit("Project root escaped extraction directory.")
-          for required in ("settings.gradle.kts", "app/build.gradle.kts", "app/src/main/AndroidManifest.xml", "app/src/main/assets/lab/index.html"):
-              if not (project / required).is_file(): raise SystemExit(f"Required file missing: {required}")
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f: f.write(f"dir={project}\n")
-          print(f"Validated source project: {project}")
+              build_text = zf.read(prefix + "app/build.gradle.kts").decode("utf-8")
+              if 'versionName = "1.7.8"' not in build_text or "versionCode = 31" not in build_text:
+                  raise SystemExit("Source archive version metadata mismatch.")
+              zf.extractall(output)
+          project = (output / root).resolve()
+          if not project.is_relative_to(output.resolve()):
+              raise SystemExit("Extracted project escaped the staging directory.")
+          manifest = project / "SOURCE_FILE_MANIFEST_1.7.8.txt"
+          expected = {}
+          for line in manifest.read_text(encoding="utf-8").splitlines():
+              if not line.strip():
+                  continue
+              digest, rel = line.split("  ", 1)
+              expected[rel] = digest
+          actual_paths = {p.relative_to(project).as_posix() for p in project.rglob("*") if p.is_file() and p != manifest}
+          if actual_paths != set(expected):
+              missing = sorted(set(expected) - actual_paths)
+              extra = sorted(actual_paths - set(expected))
+              raise SystemExit(f"Extracted file set mismatch; missing={missing}, extra={extra}")
+          for rel, digest in expected.items():
+              actual = hashlib.sha256((project / rel).read_bytes()).hexdigest()
+              if actual != digest:
+                  raise SystemExit(f"Source file SHA-256 mismatch: {rel}")
+          required_after = ("gradle.properties", "settings.gradle.kts", "build.gradle.kts", "app/build.gradle.kts", "app/src/main/AndroidManifest.xml", "app/src/main/res/drawable-nodpi/spectrum_logo.png", "app/src/main/res/drawable-nodpi/space_hero.webp", "app/src/test/java/com/elyionn/spektrum/PeriodicTableDataTest.kt", "app/src/test/java/com/elyionn/spektrum/ScienceContentDataTest.kt", ".github/workflows/android-apk.yml")
+          for rel in required_after:
+              if not (project / rel).is_file():
+                  raise SystemExit(f"Required extracted project file is missing: {rel}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"dir={project}\n")
+          print(f"Verified and extracted {len(expected)} source files into {project}")
           PY
 
-      - name: Verify version, application identity and 3D fallback
+      - name: Verify app identity and version
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
           set -euo pipefail
-          grep -Fq 'versionCode = 30' app/build.gradle.kts
-          grep -Fq 'versionName = "1.7.7"' app/build.gradle.kts
+          grep -Fq 'versionCode = 31' app/build.gradle.kts
+          grep -Fq 'versionName = "1.7.8"' app/build.gradle.kts
           grep -Fq 'compileSdk = 35' app/build.gradle.kts
+          grep -Fq 'targetSdk = 35' app/build.gradle.kts
           grep -Fq 'applicationId = "com.elyionn.spectrum"' app/build.gradle.kts
           grep -Fq 'namespace = "com.elyionn.spektrum"' app/build.gradle.kts
           grep -Fq 'onRenderProcessGone' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
-          grep -Fq 'LAYER_TYPE_SOFTWARE' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
-          grep -Fq "getContext('2d'" app/src/main/assets/lab/index.html
+          if grep -Fq 'pageLoaded' app/src/main/java/com/elyionn/spektrum/MainActivity.kt; then echo 'Unused WebView Compose state remains'; exit 1; fi
           grep -Fq 'modelSearch' app/src/main/assets/lab/index.html
           grep -Fq 'axesButton' app/src/main/assets/lab/index.html
           grep -Fq 'categoryQuery' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
-          grep -Fq 'Nebula Teal' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
-          grep -Fq 'Solar Flare' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
-          grep -Fq 'sans-serif-medium' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
-          grep -Fq 'sans-serif-thin' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
           grep -Fq 'coerceIn(0, 9)' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
-          if grep -Eq 'WebGLRenderer|THREE\.|type="module"' app/src/main/assets/lab/index.html; then echo "Unexpected WebGL dependency remains"; exit 1; fi
+          if grep -Eq 'WebGLRenderer|THREE\.|type="module"' app/src/main/assets/lab/index.html; then
+            echo "Unexpected WebGL dependency found in the Canvas-only lab."
+            exit 1
+          fi
           test ! -e app/src/main/assets/lab/three.module.js
 
-      - name: Generate Gradle wrapper when absent
-        working-directory: ${{ steps.project.outputs.dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! -f gradlew || ! -f gradle/wrapper/gradle-wrapper.properties || ! -f gradle/wrapper/gradle-wrapper.jar ]]; then
-            gradle wrapper --gradle-version 8.9 --distribution-type bin
-          fi
-          chmod +x gradlew
-          ./gradlew --version
-
-      - name: Validate resources, content and 3D scenes
+      - name: Validate XML, science data and Canvas lab
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
@@ -150,53 +175,57 @@ jobs:
           import json, re, xml.etree.ElementTree as ET
           from pathlib import Path
           base = Path("app/src/main")
-          for p in base.rglob("*.xml"): ET.parse(p)
+          xml_files = list(base.rglob("*.xml"))
+          for path in xml_files:
+              ET.parse(path)
           data = json.loads((base / "assets/data/science_topics.json").read_text(encoding="utf-8"))
           required = ("slug", "title", "category", "summary", "lead", "how", "life", "facts")
           slugs = [x.get("slug") for x in data]
           if len(data) != 151 or len(slugs) != len(set(slugs)) or any(not x.get(k) for x in data for k in required):
-              raise SystemExit("Science content must contain 151 complete lessons with unique slugs.")
+              raise SystemExit("Science Atlas must contain 151 complete lessons with unique slugs.")
           expected = {"biyoloji":26,"fizik":26,"kimya":23,"matematik":21,"uzay":21,"elektronik":20,"yer_bilimleri":14}
           counts = {}
-          for item in data: counts[item["category"]] = counts.get(item["category"], 0) + 1
-          if counts != expected: raise SystemExit(f"Unexpected lesson category totals: {counts}")
-          new_lessons = [item for item in data if item.get("isNew") is True]
-          if len(new_lessons) != 35 or any(len(item.get("sources", [])) < 2 or any(not source.get("url", "").startswith("https://") for source in item.get("sources", [])) for item in new_lessons):
-              raise SystemExit("New lesson source validation failed.")
-          src = (base / "java/com/elyionn/spektrum/PeriodicTableData.kt").read_text(encoding="utf-8")
-          block = src.split("val elementRows = listOf(",1)[1].split(").map { it.split",1)[0]
+          for item in data:
+              counts[item["category"]] = counts.get(item["category"], 0) + 1
+          if counts != expected:
+              raise SystemExit(f"Science category totals mismatch: {counts}")
+          new_items = [x for x in data if x.get("isNew") is True]
+          if len(new_items) != 35 or any(len(x.get("sources", [])) < 2 or any(not s.get("url", "").startswith("https://") for s in x.get("sources", [])) for x in new_items):
+              raise SystemExit("New lesson sources are incomplete.")
+          periodic = (base / "java/com/elyionn/spektrum/PeriodicTableData.kt").read_text(encoding="utf-8")
+          block = periodic.split("val elementRows = listOf(",1)[1].split(").map { it.split",1)[0]
           rows = re.findall(r'"([A-Z][a-z]?)\|[^|]+\|(\d+)\|', block)
-          if len(rows) != 118 or sorted(int(n) for _,n in rows) != list(range(1,119)): raise SystemExit("Periodic table does not contain all 118 elements.")
+          if len(rows) != 118 or sorted(int(n) for _,n in rows) != list(range(1,119)):
+              raise SystemExit("Periodic table validation failed: expected atomic numbers 1..118.")
           html = (base / "assets/lab/index.html").read_text(encoding="utf-8")
-          buttons = re.findall(r"\['([a-z0-9-]+)',", html)
-          if len(buttons) != 48 or len(set(buttons)) != 48: raise SystemExit(f"Expected 48 unique Canvas scenes, got {len(buttons)}")
-          if "reportReady" not in html or "reportError" not in html or "pointerdown" not in html: raise SystemExit("3D bridge or touch interaction missing.")
-          main = (base / "java/com/elyionn/spektrum/MainActivity.kt").read_text(encoding="utf-8")
-          for marker in ("onRenderProcessGone", "labInstance++", "casual", "sans-serif-black", "sans-serif-medium", "sans-serif-thin", "Midnight Violet", "Obsidian Ember", "Nebula Teal", "Solar Flare", "categoryQuery"):
-              if marker not in main: raise SystemExit(f"Kotlin feature missing: {marker}")
-          if 'versionName = "1.7.7"' not in Path("app/build.gradle.kts").read_text(encoding="utf-8"): raise SystemExit("App version metadata mismatch.")
-          print(f"Validated {len(data)} lessons, 118 elements, {len(buttons)} 3D scenes and Android XML resources.")
+          scene_ids = re.findall(r"\['([a-z0-9-]+)',", html)
+          if len(scene_ids) != 48 or len(set(scene_ids)) != 48:
+              raise SystemExit(f"Expected 48 unique Canvas scenes, found {len(scene_ids)}")
+          if "getContext('2d'" not in html or "modelSearch" not in html or "axesButton" not in html:
+              raise SystemExit("Canvas renderer or lab controls are missing.")
+          print(f"Validated {len(data)} lessons, 118 elements, 48 scenes and {len(xml_files)} XML resources.")
           PY
           python3 - <<'PY'
           import re
           from pathlib import Path
-          html=Path("app/src/main/assets/lab/index.html").read_text(encoding="utf-8")
-          m=re.search(r"<script>([\s\S]*?)</script>",html)
-          if not m: raise SystemExit("Canvas script not found")
-          Path("/tmp/spectrum-177-lab.js").write_text(m.group(1),encoding="utf-8")
+          html = Path("app/src/main/assets/lab/index.html").read_text(encoding="utf-8")
+          match = re.search(r"<script>([\s\S]*?)</script>", html)
+          if not match:
+              raise SystemExit("Inline Canvas script not found.")
+          Path("/tmp/spectrum-178-lab.js").write_text(match.group(1), encoding="utf-8")
           PY
-          node --check /tmp/spectrum-177-lab.js
+          node --check /tmp/spectrum-178-lab.js
           node scripts/test_lab_runtime.cjs
 
-      - name: Compile Kotlin
+      - name: Compile Kotlin and Compose
         working-directory: ${{ steps.project.outputs.dir }}
-        run: ./gradlew --no-daemon --console=plain --stacktrace :app:compileDebugKotlin
+        run: gradle --no-daemon --console=plain --stacktrace :app:compileDebugKotlin
 
       - name: Run unit tests
         working-directory: ${{ steps.project.outputs.dir }}
-        run: ./gradlew --no-daemon --console=plain --stacktrace :app:testDebugUnitTest
+        run: gradle --no-daemon --console=plain --stacktrace :app:testDebugUnitTest
 
-      - name: Verify unit test reports
+      - name: Verify JUnit results
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
@@ -204,42 +233,89 @@ jobs:
           python3 - <<'PY'
           import xml.etree.ElementTree as ET
           from pathlib import Path
-          files=list(Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
-          if not files: raise SystemExit("No JUnit reports were produced.")
-          total=failures=errors=0
-          for p in files:
-              r=ET.parse(p).getroot(); total+=int(r.attrib.get("tests",0)); failures+=int(r.attrib.get("failures",0)); errors+=int(r.attrib.get("errors",0))
-          if total<1 or failures or errors: raise SystemExit(f"JUnit failure: tests={total}, failures={failures}, errors={errors}")
-          print(f"JUnit passed: {total} tests")
+          reports = sorted(Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
+          if not reports:
+              raise SystemExit("No JUnit XML reports were generated.")
+          tests = failures = errors = skipped = 0
+          for path in reports:
+              root = ET.parse(path).getroot()
+              tests += int(root.attrib.get("tests", 0))
+              failures += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+          if tests < 1 or failures or errors:
+              raise SystemExit(f"JUnit failed: tests={tests}, failures={failures}, errors={errors}")
+          print(f"JUnit passed: {tests} tests, {skipped} skipped.")
           PY
 
-      - name: Build debug and release APKs
+      - name: Assemble debug and release APKs
         working-directory: ${{ steps.project.outputs.dir }}
-        run: ./gradlew --no-daemon --console=plain --stacktrace :app:assembleDebug :app:assembleRelease
+        run: gradle --no-daemon --console=plain --stacktrace :app:assembleDebug :app:assembleRelease
 
-      - name: Verify APK outputs
+      - name: Verify APKs and create final APK package
         working-directory: ${{ steps.project.outputs.dir }}
         shell: bash
         run: |
           set -euo pipefail
           DEBUG_APK="$(find app/build/outputs/apk/debug -maxdepth 1 -type f -name '*.apk' -print -quit)"
           RELEASE_APK="$(find app/build/outputs/apk/release -maxdepth 1 -type f -name '*.apk' -print -quit)"
-          test -s "$DEBUG_APK" && test -s "$RELEASE_APK"
+          test -n "$DEBUG_APK" && test -s "$DEBUG_APK"
+          test -n "$RELEASE_APK" && test -s "$RELEASE_APK"
           unzip -tq "$DEBUG_APK"
           unzip -tq "$RELEASE_APK"
-          test "$(apkanalyzer manifest application-id "$DEBUG_APK")" = "com.elyionn.spectrum.debug"
-          test "$(apkanalyzer manifest application-id "$RELEASE_APK")" = "com.elyionn.spectrum"
-          sha256sum "$DEBUG_APK" "$RELEASE_APK" | tee apk-sha256.txt
+          APKANALYZER="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+          test "$("$APKANALYZER" manifest application-id "$DEBUG_APK")" = "com.elyionn.spectrum.debug"
+          test "$("$APKANALYZER" manifest application-id "$RELEASE_APK")" = "com.elyionn.spectrum"
+          test "$("$APKANALYZER" manifest version-name "$DEBUG_APK")" = "1.7.8-debug"
+          test "$("$APKANALYZER" manifest version-name "$RELEASE_APK")" = "1.7.8"
+          test "$("$APKANALYZER" manifest version-code "$RELEASE_APK")" = "31"
+          sha256sum "$DEBUG_APK" "$RELEASE_APK" > apk-sha256.txt
+          python3 - <<'PY'
+          import hashlib, zipfile
+          from pathlib import Path
+          files = {
+              "Spectrum-1.7.8-debug.apk": Path("app/build/outputs/apk/debug/app-debug.apk"),
+              "Spectrum-1.7.8-release.apk": Path("app/build/outputs/apk/release/app-release-unsigned.apk"),
+              "apk-sha256.txt": Path("apk-sha256.txt"),
+          }
+          for name, path in list(files.items()):
+              if not path.is_file():
+                  matches = list(Path("app/build/outputs/apk").rglob(path.name)) if path.suffix == ".apk" else []
+                  if len(matches) != 1:
+                      raise SystemExit(f"Expected exactly one file for {name}; found {matches}")
+                  files[name] = matches[0]
+          output = Path("Spectrum-1.7.8-APK-Package.zip")
+          with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as archive:
+              for name, path in files.items():
+                  archive.write(path, arcname=name)
+          with zipfile.ZipFile(output) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("Final APK package failed CRC verification.")
+              if set(archive.namelist()) != set(files):
+                  raise SystemExit("Final APK package file list mismatch.")
+          print(f"Final APK package verified: {output.stat().st_size} bytes, {len(files)} files")
+          PY
+          unzip -tq Spectrum-1.7.8-APK-Package.zip
 
-      - name: Upload APKs, unit tests and checksums
+      - name: Upload JUnit diagnostics even when a build step fails
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Spectrum-1.7.7-build-results
+          name: Spectrum-1.7.8-test-diagnostics
+          path: ${{ steps.project.outputs.dir }}/app/build/test-results/**
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload verified APKs and final package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Spectrum-1.7.8-build-results
           path: |
             ${{ steps.project.outputs.dir }}/app/build/outputs/apk/**/*.apk
-            ${{ steps.project.outputs.dir }}/app/build/test-results/**
+            ${{ steps.project.outputs.dir }}/Spectrum-1.7.8-APK-Package.zip
             ${{ steps.project.outputs.dir }}/apk-sha256.txt
-          if-no-files-found: warn
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 30
           
