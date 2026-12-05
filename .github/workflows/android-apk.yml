@@ -625,7 +625,87 @@ jobs:
           print("Both APKs passed ZIP CRC, member and SHA-256 checks.")
           PY
 
-          cd "$GITHUB_WORKSPACE/dist"
+                    cd "$GITHUB_WORKSPACE/dist"
           sha256sum -c apk-sha256.txt
 
-          echo "APK signature and metadata che
+          echo "APK signature and metadata checks passed."
+
+      - name: Publish APK files directly as GitHub Release assets
+        id: publish
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          DIST="$GITHUB_WORKSPACE/dist"
+          TAG="spectrum-1.8.2-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          test -s "$DIST/Spectrum-1.8.2-test-release.apk"
+          test -s "$DIST/Spectrum-1.8.2-debug.apk"
+          test -s "$DIST/apk-sha256.txt"
+
+          cat > "$DIST/release-notes.txt" <<'NOTES'
+          Spectrum 1.8.2 test builds.
+          Install Spectrum-1.8.2-test-release.apk directly.
+          This is a signed test build, not a Play Store production-signed package.
+          NOTES
+
+          gh release create "$TAG" \
+            "$DIST/Spectrum-1.8.2-test-release.apk" \
+            "$DIST/Spectrum-1.8.2-debug.apk" \
+            "$DIST/apk-sha256.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Spectrum 1.8.2 Build ${GITHUB_RUN_NUMBER}" \
+            --notes-file "$DIST/release-notes.txt" \
+            --target "$GITHUB_SHA"
+
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Download Release assets and verify SHA-256
+        if: success()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          VERIFY_DIR="$RUNNER_TEMP/spectrum-release-verification"
+          mkdir -p "$VERIFY_DIR"
+
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$VERIFY_DIR"
+
+          cd "$VERIFY_DIR"
+          sha256sum -c apk-sha256.txt
+
+      - name: Upload APK Artifacts
+        if: always() && steps.apk.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Spectrum-1.8.2-APKs
+          path: |
+            dist/Spectrum-1.8.2-debug.apk
+            dist/Spectrum-1.8.2-test-release.apk
+            dist/apk-sha256.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Spectrum 1.8.2 Android Build"
+            echo "- APK validation: ${{ steps.apk.outcome }}"
+            echo "- Release publication: ${{ steps.publish.outcome }}"
+            echo ""
+            if [[ -n "${RELEASE_TAG:-}" ]]; then
+              echo "- Release tag: $RELEASE_TAG"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          
+
+        
