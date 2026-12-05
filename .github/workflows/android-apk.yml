@@ -220,9 +220,30 @@ jobs:
           test -s "$DEBUG_APK" && test -s "$RELEASE_APK"
           unzip -tq "$DEBUG_APK"
           unzip -tq "$RELEASE_APK"
-          apksigner verify --verbose "$DEBUG_APK"
-          test "$(apkanalyzer manifest application-id "$DEBUG_APK")" = "com.elyionn.spectrum.debug"
-          test "$(apkanalyzer manifest application-id "$RELEASE_APK")" = "com.elyionn.spectrum"
+
+          # Resolve Android SDK tools explicitly. setup-android installs SDK packages,
+          # but does not guarantee build-tools are exported to PATH on every runner.
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT/build-tools" ]]; then
+            echo "ERROR: Android SDK build-tools directory not found. ANDROID_SDK_ROOT=$SDK_ROOT ANDROID_HOME=${ANDROID_HOME:-}" >&2
+            exit 1
+          fi
+          APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          if [[ ! -x "$APKSIGNER" ]]; then
+            APKSIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner -perm -u+x | sort -V | tail -n 1)"
+          fi
+          APKANALYZER="$SDK_ROOT/cmdline-tools/latest/bin/apkanalyzer"
+          if [[ ! -x "$APKANALYZER" ]]; then
+            APKANALYZER="$(find "$SDK_ROOT/cmdline-tools" -type f -name apkanalyzer -perm -u+x | head -n 1)"
+          fi
+          test -x "$APKSIGNER" || { echo "ERROR: apksigner was not found under $SDK_ROOT/build-tools" >&2; exit 1; }
+          test -x "$APKANALYZER" || { echo "ERROR: apkanalyzer was not found under $SDK_ROOT/cmdline-tools" >&2; exit 1; }
+          echo "Using apksigner: $APKSIGNER"
+          echo "Using apkanalyzer: $APKANALYZER"
+
+          "$APKSIGNER" verify --verbose "$DEBUG_APK"
+          test "$("$APKANALYZER" manifest application-id "$DEBUG_APK")" = "com.elyionn.spectrum.debug"
+          test "$("$APKANALYZER" manifest application-id "$RELEASE_APK")" = "com.elyionn.spectrum"
           sha256sum "$DEBUG_APK" "$RELEASE_APK" | tee apk-sha256.txt
 
       - name: Create and verify portable APK package (ZIP_STORED)
