@@ -330,7 +330,7 @@ jobs:
 
           package_hash = hashlib.sha256(output.read_bytes()).hexdigest()
           Path("package-sha256.txt").write_text(
-              f"{package_hash}  {output.name}\\n", encoding="utf-8"
+              f"{package_hash}  {output.name}\n", encoding="utf-8"
           )
           print(f"Verified package: {output.stat().st_size} bytes; {len(files)} members; round-trip SHA-256 passed.")
           print(f"Package SHA-256: {package_hash}")
