@@ -334,8 +334,8 @@ jobs:
           RELEASE_VERIFY="$("$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK" 2>&1)"
           printf '%s\n' "$DEBUG_VERIFY"
           printf '%s\n' "$RELEASE_VERIFY"
-          grep -Fq 'Verified using v2 scheme: true' <<< "$DEBUG_VERIFY"
-          grep -Fq 'Verified using v2 scheme: true' <<< "$RELEASE_VERIFY"
+          grep -Eq 'Verified using v2 scheme.*: true' <<< "$DEBUG_VERIFY"
+            grep -Eq 'Verified using v2 scheme.*: true' <<< "$RELEASE_VERIFY"
 
           DEBUG_BADGING="$("$AAPT" dump badging "$DEBUG_APK" | sed -n '1p')"
           RELEASE_BADGING="$("$AAPT" dump badging "$RELEASE_APK" | sed -n '1p')"
