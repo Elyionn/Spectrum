@@ -502,3 +502,4 @@ jobs:
               echo "- Release tag: $RELEASE_TAG"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+          
