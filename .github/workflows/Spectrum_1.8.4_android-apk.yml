@@ -1,0 +1,509 @@
+name: Spectrum 1.8.4 Android Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'Spectrum_1.8.4_Android_Project.zip'
+      - '.github/workflows/android-apk.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: spectrum-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate, test, build and publish APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Detect preinstalled Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT" ]]; then
+            echo "Android SDK root is not available on this runner."
+            exit 1
+          fi
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "Android sdkmanager was not found."
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          "$SDKMANAGER" --version
+
+      - name: Accept Android SDK licenses and install build packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$SDKMANAGER" <<'PY'
+          import subprocess
+          import sys
+          result = subprocess.run(
+              [sys.argv[1], "--licenses"],
+              input="y\n" * 100,
+              text=True,
+              check=False
+          )
+          if result.returncode:
+              raise SystemExit(result.returncode)
+          PY
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+          "$SDKMANAGER" --list_installed
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Restore stable test signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: spectrum-android-test-keystore-v1
+
+      - name: Ensure test signing key exists
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          if [[ ! -s "$HOME/.android/debug.keystore" ]]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -dname "CN=Android Debug,O=Android,C=US" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000
+          fi
+          test -s "$HOME/.android/debug.keystore"
+
+      - name: Verify Android build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          gradle --version
+          test -d "$ANDROID_HOME/platforms/android-35"
+          BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/35.0.0"
+          test -x "$BUILD_TOOLS_DIR/apksigner"
+          test -x "$BUILD_TOOLS_DIR/aapt"
+          echo "APKSIGNER=$BUILD_TOOLS_DIR/apksigner" >> "$GITHUB_ENV"
+          echo "AAPT=$BUILD_TOOLS_DIR/aapt" >> "$GITHUB_ENV"
+          command -v gh
+
+      - name: Validate and safely extract source ZIP
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import shutil
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          archive = Path("Spectrum_1.8.4_Android_Project.zip")
+          if not archive.is_file() or archive.stat().st_size < 500_000:
+              raise SystemExit("Spectrum 1.8.4 source ZIP is missing or too small.")
+
+          staging = Path(os.environ["RUNNER_TEMP"]) / "spectrum-184-source"
+          if staging.exists():
+              shutil.rmtree(staging)
+          staging.mkdir(parents=True)
+
+          with zipfile.ZipFile(archive) as zf:
+              bad = zf.testzip()
+              if bad:
+                  raise SystemExit(f"Source ZIP CRC failure: {bad}")
+              infos = zf.infolist()
+              names = [entry.filename for entry in infos]
+              if len(names) != len(set(names)):
+                  raise SystemExit("Source ZIP contains duplicate member paths.")
+
+              total = 0
+              for entry in infos:
+                  raw = entry.filename
+                  path = PurePosixPath(raw.replace("\\", "/"))
+                  mode = entry.external_attr >> 16
+                  if "\\" in raw or path.is_absolute() or ".." in path.parts or stat.S_ISLNK(mode):
+                      raise SystemExit(f"Unsafe source ZIP member: {raw}")
+                  total += entry.file_size
+                  if entry.file_size > 30_000_000 or total > 120_000_000:
+                      raise SystemExit("Source ZIP exceeds extraction safety limits.")
+
+              roots = []
+              required = (
+                  "app/build.gradle.kts",
+                  "app/src/main/AndroidManifest.xml",
+                  "app/src/main/java/com/elyionn/spektrum/MainActivity.kt",
+                  "app/src/main/assets/data/science_topics.json",
+                  "app/src/main/assets/lab/index.html",
+                  "scripts/test_lab_runtime.cjs",
+                  "SOURCE_FILE_MANIFEST_1.8.4.txt",
+              )
+              for name in names:
+                  if PurePosixPath(name).name != "settings.gradle.kts":
+                      continue
+                  parent = str(PurePosixPath(name).parent)
+                  prefix = "" if parent == "." else parent + "/"
+                  if all(prefix + item in names for item in required):
+                      roots.append(parent)
+              if len(roots) != 1:
+                  raise SystemExit(f"Expected one complete project root, found: {roots}")
+
+              root = roots[0]
+              prefix = "" if root == "." else root + "/"
+              gradle_text = zf.read(prefix + "app/build.gradle.kts").decode("utf-8")
+              if 'versionName = "1.8.4"' not in gradle_text or "versionCode = 35" not in gradle_text:
+                  raise SystemExit("Android version metadata is not 1.8.4 / 35.")
+              zf.extractall(staging)
+
+          project = (staging / root).resolve()
+          if not project.is_relative_to(staging.resolve()):
+              raise SystemExit("Extracted project escaped the staging directory.")
+
+          manifest = project / "SOURCE_FILE_MANIFEST_1.8.4.txt"
+          expected = {}
+          for line in manifest.read_text(encoding="utf-8").splitlines():
+              if not line.strip():
+                  continue
+              digest, relative = line.split("  ", 1)
+              if relative in expected:
+                  raise SystemExit(f"Duplicate manifest entry: {relative}")
+              expected[relative] = digest
+
+          actual = {
+              file.relative_to(project).as_posix()
+              for file in project.rglob("*")
+              if file.is_file() and file != manifest
+          }
+          if actual != set(expected):
+              raise SystemExit(
+                  f"Source manifest file-set mismatch: "
+                  f"missing={sorted(set(expected)-actual)}, "
+                  f"extra={sorted(actual-set(expected))}"
+              )
+          for relative, digest in expected.items():
+              path = project / relative
+              if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                  raise SystemExit(f"Source SHA-256 mismatch: {relative}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"dir={project}\n")
+          print(f"Source archive verified: {len(expected)} files; CRC and SHA-256 passed.")
+          PY
+
+      - name: Verify app identity and WebGL integration
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -Fq 'versionCode = 35' app/build.gradle.kts
+          grep -Fq 'versionName = "1.8.4"' app/build.gradle.kts
+          grep -Fq 'compileSdk = 35' app/build.gradle.kts
+          grep -Fq 'targetSdk = 35' app/build.gradle.kts
+          grep -Fq 'applicationId = "com.elyionn.spectrum"' app/build.gradle.kts
+          grep -Fq 'namespace = "com.elyionn.spektrum"' app/build.gradle.kts
+          grep -Fq 'setLayerType(android.view.View.LAYER_TYPE_HARDWARE' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
+          grep -Fq "getContext('webgl'" app/src/main/assets/lab/index.html
+          grep -Fq 'webglcontextlost' app/src/main/assets/lab/index.html
+          grep -Fq 'Triple("Öğrenme", Icons.Default.School' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
+          grep -Fq 'Triple("Kütüphane", Icons.Default.MenuBook' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
+          grep -Fq 'onPeriodicTable = { page = "PeriyodikTablo" }' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
+          grep -Fq 'topic.advanced' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
+          test -s app/src/main/java/com/elyionn/spektrum/UserLearningData.kt
+          grep -Fq 'recordRecentTopic' app/src/test/java/com/elyionn/spektrum/UserLearningDataTest.kt
+          grep -Fq '"kalp" -> "heart"' app/src/main/java/com/elyionn/spektrum/MainActivity.kt
+          if grep -Fq "getContext('2d'" app/src/main/assets/lab/index.html; then
+            echo "Legacy Canvas 2D renderer remains in the WebGL lab."
+            exit 1
+          fi
+          if grep -Eq '<script[^>]+src=|https?://' app/src/main/assets/lab/index.html; then
+            echo "Unexpected remote dependency found in offline lab."
+            exit 1
+          fi
+
+      - name: Validate XML, science content and periodic table
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import re
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          base = Path("app/src/main")
+          xml_files = sorted(base.rglob("*.xml"))
+          for path in xml_files:
+              ET.parse(path)
+
+          lessons = json.loads((base / "assets/data/science_topics.json").read_text(encoding="utf-8"))
+          required = ("slug", "title", "category", "summary", "lead", "how", "life", "facts")
+          slugs = [item.get("slug") for item in lessons]
+          if len(lessons) != 151 or len(slugs) != len(set(slugs)):
+              raise SystemExit("Expected 151 unique science lessons.")
+          if any(not item.get(key) for item in lessons for key in required):
+              raise SystemExit("A science lesson is missing a required field.")
+
+          expected_categories = {
+              "biyoloji": 26, "fizik": 26, "kimya": 23, "matematik": 21,
+              "uzay": 21, "elektronik": 20, "yer_bilimleri": 14,
+          }
+          actual_categories = {}
+          for item in lessons:
+              category = item["category"]
+              actual_categories[category] = actual_categories.get(category, 0) + 1
+          if actual_categories != expected_categories:
+              raise SystemExit(f"Science category totals mismatch: {actual_categories}")
+
+          periodic = (base / "java/com/elyionn/spektrum/PeriodicTableData.kt").read_text(encoding="utf-8")
+          block = periodic.split("val elementRows = listOf(", 1)[1].split(").map { it.split", 1)[0]
+          elements = re.findall(r'"([A-Z][a-z]?)\|[^|]+\|(\d+)\|', block)
+          if len(elements) != 118 or sorted(int(number) for _, number in elements) != list(range(1, 119)):
+              raise SystemExit("Periodic table must contain all 118 atomic numbers.")
+
+          html = (base / "assets/lab/index.html").read_text(encoding="utf-8")
+          models = re.findall(r"\['([a-z0-9-]+)',", html)
+          if len(models) != 49 or len(set(models)) != 49 or "heart" not in models:
+              raise SystemExit(f"Expected 49 unique WebGL scenes including heart; found {len(models)}.")
+          script = re.search(r"<script>([\s\S]*?)</script>", html)
+          if not script:
+              raise SystemExit("Inline WebGL script is missing.")
+          Path("/tmp/spectrum-184-webgl.js").write_text(script.group(1), encoding="utf-8")
+          print(f"Validated {len(lessons)} lessons, 118 elements, 49 WebGL scenes and {len(xml_files)} XML files.")
+          PY
+          node --check /tmp/spectrum-184-webgl.js
+          node scripts/test_lab_runtime.cjs
+
+      - name: Compile Kotlin and Compose
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: gradle --no-daemon --console=plain --stacktrace :app:compileDebugKotlin
+
+      - name: Run unit tests
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: gradle --no-daemon --console=plain --stacktrace :app:testDebugUnitTest
+
+      - name: Verify JUnit results
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          reports = sorted(Path("app/build/test-results/testDebugUnitTest").glob("TEST-*.xml"))
+          if not reports:
+              raise SystemExit("No JUnit XML reports were generated.")
+          tests = failures = errors = 0
+          for report in reports:
+              root = ET.parse(report).getroot()
+              tests += int(root.attrib.get("tests", 0))
+              failures += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+          if tests < 1 or failures or errors:
+              raise SystemExit(f"JUnit failed: tests={tests}, failures={failures}, errors={errors}")
+          print(f"JUnit passed: {tests} tests.")
+          PY
+
+      - name: Build debug and release APKs
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          gradle --no-daemon --console=plain --stacktrace \
+            :app:assembleDebug \
+            :app:assembleRelease
+
+      - name: Validate APKs and create checksums
+        id: apk
+        working-directory: ${{ steps.project.outputs.dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$DEBUG_APK"
+          test -s "$RELEASE_APK"
+          unzip -tq "$DEBUG_APK"
+          unzip -tq "$RELEASE_APK"
+
+          DEBUG_VERIFY="$("$APKSIGNER" verify --verbose --print-certs "$DEBUG_APK" 2>&1)"
+          RELEASE_VERIFY="$("$APKSIGNER" verify --verbose --print-certs "$RELEASE_APK" 2>&1)"
+          printf '%s\\n' "$DEBUG_VERIFY"
+          printf '%s\\n' "$RELEASE_VERIFY"
+          grep -Eq 'Verified using v2 scheme.*: true' <<< "$DEBUG_VERIFY"
+          grep -Eq 'Verified using v2 scheme.*: true' <<< "$RELEASE_VERIFY"
+
+          DEBUG_BADGING="$("$AAPT" dump badging "$DEBUG_APK" | sed -n '1p')"
+          RELEASE_BADGING="$("$AAPT" dump badging "$RELEASE_APK" | sed -n '1p')"
+          grep -Fq "name='com.elyionn.spectrum.debug'" <<< "$DEBUG_BADGING"
+          grep -Fq "versionCode='35'" <<< "$DEBUG_BADGING"
+          grep -Fq "versionName='1.8.4-debug'" <<< "$DEBUG_BADGING"
+          grep -Fq "name='com.elyionn.spectrum'" <<< "$RELEASE_BADGING"
+          grep -Fq "versionCode='35'" <<< "$RELEASE_BADGING"
+          grep -Fq "versionName='1.8.4'" <<< "$RELEASE_BADGING"
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import zipfile
+          from pathlib import Path
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          dist = workspace / "dist"
+          files = {
+              "Spectrum-1.8.4-debug.apk": Path("app/build/outputs/apk/debug/app-debug.apk"),
+              "Spectrum-1.8.4-test-release.apk": Path("app/build/outputs/apk/release/app-release.apk"),
+          }
+          for name, source in files.items():
+              if not source.is_file() or source.stat().st_size < 500_000:
+                  raise SystemExit(f"APK missing or implausibly small: {source}")
+              with zipfile.ZipFile(source) as apk:
+                  bad = apk.testzip()
+                  if bad:
+                      raise SystemExit(f"APK CRC failure in {name}: {bad}")
+                  members = set(apk.namelist())
+                  for required in ("AndroidManifest.xml", "classes.dex"):
+                      if required not in members:
+                          raise SystemExit(f"{name} is missing {required}")
+              (dist / name).write_bytes(source.read_bytes())
+          with (dist / "apk-sha256.txt").open("w", encoding="utf-8", newline="\n") as out:
+              for name in files:
+                  digest = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+                  out.write(f"{digest}  {name}\n")
+          PY
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum -c apk-sha256.txt
+
+      - name: Publish direct APK Release assets
+        id: publish
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIST="$GITHUB_WORKSPACE/dist"
+          TAG="spectrum-1.8.4-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cat > "$DIST/release-notes.txt" <<'NOTES'
+          Spectrum 1.8.4 Android test build.
+          Install Spectrum-1.8.4-test-release.apk directly. Do not extract the APK.
+          This test build is not Play Store production-signed unless a production keystore is configured.
+          NOTES
+          gh release create "$TAG" \
+            "$DIST/Spectrum-1.8.4-test-release.apk" \
+            "$DIST/Spectrum-1.8.4-debug.apk" \
+            "$DIST/apk-sha256.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Spectrum 1.8.4 Build ${GITHUB_RUN_NUMBER}" \
+            --notes-file "$DIST/release-notes.txt" \
+            --target "$GITHUB_SHA"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Download Release assets and verify SHA-256
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="$RUNNER_TEMP/spectrum-release-check"
+          mkdir -p "$VERIFY_DIR"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$VERIFY_DIR"
+          test -s "$VERIFY_DIR/Spectrum-1.8.4-debug.apk"
+          test -s "$VERIFY_DIR/Spectrum-1.8.4-test-release.apk"
+          test -s "$VERIFY_DIR/apk-sha256.txt"
+          (cd "$VERIFY_DIR" && sha256sum -c apk-sha256.txt)
+          python3 - "$GITHUB_WORKSPACE/dist" "$VERIFY_DIR" <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+          source, downloaded = map(Path, sys.argv[1:])
+          for name in ("Spectrum-1.8.4-debug.apk", "Spectrum-1.8.4-test-release.apk"):
+              a = hashlib.sha256((source / name).read_bytes()).hexdigest()
+              b = hashlib.sha256((downloaded / name).read_bytes()).hexdigest()
+              if a != b:
+                  raise SystemExit(f"Release download SHA-256 mismatch: {name}")
+          print("GitHub Release download round-trip passed.")
+          PY
+
+      - name: Upload raw APK Artifact files
+        id: artifact
+        if: always() && steps.apk.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Spectrum-1.8.4-Android-APKs
+          path: |
+            dist/Spectrum-1.8.4-debug.apk
+            dist/Spectrum-1.8.4-test-release.apk
+            dist/apk-sha256.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Download Artifact and verify extraction
+        if: steps.artifact.outcome == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: Spectrum-1.8.4-Android-APKs
+          path: ${{ runner.temp }}/spectrum-artifact-check
+
+      - name: Verify extracted Artifact files
+        if: steps.artifact.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="$RUNNER_TEMP/spectrum-artifact-check"
+          test -s "$VERIFY_DIR/Spectrum-1.8.4-debug.apk"
+          test -s "$VERIFY_DIR/Spectrum-1.8.4-test-release.apk"
+          test -s "$VERIFY_DIR/apk-sha256.txt"
+          (cd "$VERIFY_DIR" && sha256sum -c apk-sha256.txt)
+          echo "Actions Artifact extraction round-trip passed."
+
+      - name: Write build summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Spectrum 1.8.4 Android Build"
+            echo ""
+            echo "- Job: ${{ job.status }}"
+            echo "- Source ZIP validation: ${{ steps.project.outcome }}"
+            echo "- APK validation: ${{ steps.apk.outcome }}"
+            echo "- Release publication: ${{ steps.publish.outcome }}"
+            echo "- Artifact upload: ${{ steps.artifact.outcome }}"
+            if [[ -n "${RELEASE_TAG:-}" ]]; then
+              echo "- Release tag: $RELEASE_TAG"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
